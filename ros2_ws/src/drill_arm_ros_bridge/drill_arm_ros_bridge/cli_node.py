@@ -45,6 +45,32 @@ class DrillArmCLI(Node):
             time.sleep(0.05)
         return True
 
+    def _run_goal(self, client, goal, feedback_cb, timeout):
+        """Send an action goal and wait for its result.
+
+        Returns the result, or None if the goal was rejected or timed out
+        (a message is printed). On Ctrl-C the goal is cancelled and None is returned.
+        """
+        send_future = client.send_goal_async(goal, feedback_callback=feedback_cb)
+        if not self._wait(send_future) or send_future.result() is None:
+            print('  Goal was not sent')
+            return None
+        gh = send_future.result()
+        if not gh.accepted:
+            print('  Goal rejected (another action may be running)')
+            return None
+        result_future = gh.get_result_async()
+        try:
+            if not self._wait(result_future, timeout=timeout):
+                gh.cancel_goal_async()
+                print('  No result in time — cancel requested')
+                return None
+        except KeyboardInterrupt:
+            print('\n  Cancelling...')
+            gh.cancel_goal_async()
+            return None
+        return result_future.result().result
+
     def _call_service(self, client, label):
         if not client.wait_for_service(timeout_sec=2.0):
             print(f'  {label}: service not available')
@@ -137,13 +163,9 @@ class DrillArmCLI(Node):
                 def home_feedback(fb):
                     print(f'    phase={fb.feedback.phase}  Y={fb.feedback.current_mm:.1f}mm')
 
-                future = self.home_ac.send_goal_async(Home.Goal(), feedback_callback=home_feedback)
-                self._wait(future)
-                gh = future.result()
-                result_future = gh.get_result_async()
-                self._wait(result_future, timeout=120.0)
-                r = result_future.result().result
-                print(f'  {"Done — homed at Y=0." if r.success else "Failed: " + r.message}')
+                r = self._run_goal(self.home_ac, Home.Goal(), home_feedback, 120.0)
+                if r is not None:
+                    print(f'  {"Done — homed at Y=0." if r.success else "Failed: " + r.message}')
 
             # ── MOVE ─────────────────────────────────────────────────────────
             elif cmd == 'move':
@@ -160,13 +182,9 @@ class DrillArmCLI(Node):
                 def move_feedback(fb):
                     print(f'    Y={fb.feedback.current_mm:.1f}mm  moving={fb.feedback.moving}')
 
-                future = self.move_ac.send_goal_async(goal, feedback_callback=move_feedback)
-                self._wait(future)
-                gh = future.result()
-                result_future = gh.get_result_async()
-                self._wait(result_future, timeout=300.0)
-                r = result_future.result().result
-                print(f'  {"Done. Final Y=" + str(round(r.final_mm, 1)) + "mm" if r.success else "Failed: " + r.message}')
+                r = self._run_goal(self.move_ac, goal, move_feedback, 300.0)
+                if r is not None:
+                    print(f'  {"Done. Final Y=" + str(round(r.final_mm, 1)) + "mm" if r.success else "Failed: " + r.message}')
 
             # ── DRILL ────────────────────────────────────────────────────────
             elif cmd == 'drill':
@@ -187,20 +205,12 @@ class DrillArmCLI(Node):
                     f = fb.feedback
                     print(f'    Y={f.current_mm:.1f}mm  Force={f.force_g:.0f}g  drill={f.drill_percent}%')
 
-                future = self.drill_ac.send_goal_async(goal, feedback_callback=drill_feedback)
-                self._wait(future)
-                gh = future.result()
-                try:
-                    result_future = gh.get_result_async()
-                    self._wait(result_future, timeout=600.0)
-                    r = result_future.result().result
+                r = self._run_goal(self.drill_ac, goal, drill_feedback, 600.0)
+                if r is not None:
                     if r.success:
                         print(f'  Done. Final Y={r.final_mm:.1f}mm  Force={r.final_force_g:.0f}g')
                     else:
                         print(f'  Failed: {r.message}')
-                except KeyboardInterrupt:
-                    print('\n  Cancelling...')
-                    gh.cancel_goal_async()
 
             # ── QUIT ─────────────────────────────────────────────────────────
             elif cmd == 'quit':
